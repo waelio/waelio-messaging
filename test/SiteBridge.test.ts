@@ -6,6 +6,10 @@ import { WebSocket } from 'ws';
 import { MessagingHub } from '../src/index.js';
 import { createSiteBridge } from '../src/sdk/SiteBridge.js';
 
+if (typeof globalThis.WebSocket === 'undefined') {
+    (globalThis as unknown as { WebSocket: typeof WebSocket }).WebSocket = WebSocket;
+}
+
 async function startHub(options: ConstructorParameters<typeof MessagingHub>[1] = {}) {
     const server = http.createServer();
     await new Promise<void>((resolve) => server.listen(0, resolve));

@@ -2,6 +2,11 @@ import 'mocha';
 import { expect } from 'chai';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
+import { WebSocket as NodeWebSocket } from 'ws';
+
+if (typeof globalThis.WebSocket === 'undefined') {
+    (globalThis as unknown as { WebSocket: typeof NodeWebSocket }).WebSocket = NodeWebSocket;
+}
 import {
     MessagingHub,
     MemoryMessageStore,

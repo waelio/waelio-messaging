@@ -118,6 +118,12 @@ export class MessagingClient {
     private _messages: IncomingMessageEvent[] = [];
 
     constructor(url: string, options: MessagingClientOptions = {}) {
+        if (typeof globalThis.WebSocket === 'undefined') {
+            throw new Error(
+                'Global WebSocket is not available in this runtime. Use Node.js 22+, a browser, or assign `globalThis.WebSocket` from `ws`.',
+            );
+        }
+
         const finalUrl = appendTokenToUrl(url, options.token);
 
         this.queueOffline = options.queueOffline ?? true;
