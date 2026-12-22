@@ -1,59 +1,82 @@
 /// <reference lib="dom" />
 /**
  * <waelio-message> custom element
- * Sends a WebSocket message to the messaging hub.
+ * Declarative Web Component for sending and receiving real-time messages
+ * over WebSockets with MessagingHub.
  *
  * Attributes:
- *  - target: recipient client ID (omit & use broadcast to send to all)
+ *  - target: recipient client ID (omit & use broadcast or room to target others)
+ *  - room: named room to automatically join and send messages to
  *  - message: message text/payload
- *  - broadcast: boolean attribute to broadcast
+ *  - broadcast: boolean attribute to broadcast to all connected users
  *  - ws-url: override WebSocket URL (defaults to same origin)
+ *  - token: optional auth token appended as `?token=...`
  *  - send-on: "connect" (default), "manual", or "click"
- *  - reconnect: boolean attribute to auto reconnect with backoff
+ *  - reconnect: boolean attribute to auto-reconnect with exponential backoff
  *
  * Methods:
- *  - send(message?: string, target?: string, opts?: { broadcast?: boolean })
+ *  - send(message?: string, target?: string, opts?: { broadcast?: boolean; room?: string })
+ *  - joinRoom(room: string)
+ *  - leaveRoom(room?: string)
  *  - connect()
  *  - disconnect()
  *
  * Events (CustomEvent):
  *  - connected { clientId }
  *  - disconnected { reason }
- *  - sent { clientId, to, payload, broadcast }
+ *  - sent { clientId, to, room, payload, broadcast }
+ *  - message { id, from, to, roomId, payload, isBroadcast, timestamp }
+ *  - user-list { users, presence }
+ *  - room-joined { roomId, members }
  *  - error { error }
  */
 
-interface WaelioMessageSendOptions { broadcast?: boolean }
+interface WaelioMessageSendOptions {
+    broadcast?: boolean;
+    room?: string;
+}
 
 type SendOnMode = 'connect' | 'manual' | 'click';
 
-interface HubRegisterSuccess { type: 'register-success'; id: string }
+interface HubRegisterSuccess {
+    type: 'register-success';
+    id: string;
+}
 
-// Light protocol subset for type safety
 type InboundHubMessage =
     | HubRegisterSuccess
     | { type: 'error'; message: string }
-    | { type: string;[k: string]: any };
+    | { type: string; [k: string]: unknown };
 
 const RETRY_DELAYS = [1000, 2000, 5000, 10000, 20000];
+const HEARTBEAT_INTERVAL_MS = 25_000;
 
 class WaelioMessageElement extends HTMLElement {
     private ws: WebSocket | null = null;
     private clientId: string = '';
-    private connected: boolean = false;
+    private registered: boolean = false;
     private attempt = 0;
     private shouldReconnect = true;
-    private pendingSend: (() => void) | null = null;
+    private pendingQueue: Array<() => void> = [];
+    private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+    private clickHandler: (() => void) | null = null;
 
     static get observedAttributes() {
-        return ['target', 'message', 'broadcast', 'ws-url', 'send-on', 'reconnect'];
+        return ['target', 'room', 'message', 'broadcast', 'ws-url', 'token', 'send-on', 'reconnect'];
     }
 
     get target() { return this.getAttribute('target') || ''; }
     set target(v: string) { this.setAttribute('target', v); }
 
+    get room() { return this.getAttribute('room') || ''; }
+    set room(v: string) { this.setAttribute('room', v); }
+
     get message() { return this.getAttribute('message') || ''; }
     set message(v: string) { this.setAttribute('message', v); }
+
+    get token() { return this.getAttribute('token') || ''; }
+    set token(v: string) { this.setAttribute('token', v); }
 
     get broadcast() { return this.hasAttribute('broadcast'); }
     set broadcast(v: boolean) { v ? this.setAttribute('broadcast', '') : this.removeAttribute('broadcast'); }
@@ -71,43 +94,55 @@ class WaelioMessageElement extends HTMLElement {
     set reconnect(v: boolean) { v ? this.setAttribute('reconnect', '') : this.removeAttribute('reconnect'); }
 
     connectedCallback() {
+        this.shouldReconnect = true;
         if (!this.hasAttribute('reconnect')) this.reconnect = true;
         if (this.sendOn === 'click') {
             this.style.cursor = 'pointer';
-            this.addEventListener('click', () => this.send());
+            this.clickHandler = () => this.send();
+            this.addEventListener('click', this.clickHandler);
         }
         this.connect();
     }
 
     disconnectedCallback() {
         this.shouldReconnect = false;
+        if (this.clickHandler) {
+            this.removeEventListener('click', this.clickHandler);
+            this.clickHandler = null;
+        }
         this.disconnect();
     }
 
     attributeChangedCallback() {
-        // No immediate action needed; getters reflect current attributes.
+        // Getters reflect live attributes.
     }
 
     connect() {
-        if (this.ws) return; // Already connecting/connected
-        const url = this.wsUrl;
+        if (this.ws) return;
+        const baseUrl = this.wsUrl;
+        const url = this.token
+            ? `${baseUrl}${baseUrl.includes('?') ? '&' : '?'}token=${encodeURIComponent(this.token)}`
+            : baseUrl;
+
         try {
             this.ws = new WebSocket(url);
         } catch (e) {
             this._emitError(e instanceof Error ? e : new Error(String(e)));
             return;
         }
+
         this.ws.onopen = () => {
-            this.connected = true;
-            this._emit('connected', { clientId: this.clientId });
+            this.attempt = 0;
+            this._startHeartbeat();
         };
         this.ws.onmessage = (ev) => this._handleInbound(ev.data);
         this.ws.onclose = (ev) => {
-            const prevConnected = this.connected;
-            this.connected = false;
+            const wasRegistered = this.registered;
+            this.registered = false;
+            this._stopHeartbeat();
             this.ws = null;
             this._emit('disconnected', { reason: ev.reason || 'closed' });
-            if (prevConnected && this.reconnect && this.shouldReconnect) {
+            if (wasRegistered && this.reconnect && this.shouldReconnect) {
                 this._scheduleReconnect();
             }
         };
@@ -115,59 +150,138 @@ class WaelioMessageElement extends HTMLElement {
     }
 
     disconnect() {
+        this._stopHeartbeat();
+        if (this.reconnectTimer !== null) {
+            clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+        }
         if (this.ws) {
             this.ws.close(1000, 'component detached');
             this.ws = null;
         }
+        this.registered = false;
+    }
+
+    joinRoom(room: string) {
+        if (!room) return;
+        this.room = room;
+        this._sendRaw({ type: 'join-room', room });
+    }
+
+    leaveRoom(room?: string) {
+        const targetRoom = room ?? this.room;
+        if (!targetRoom) return;
+        this._sendRaw({ type: 'leave-room', roomId: targetRoom });
     }
 
     send(messageOverride?: string, targetOverride?: string, opts: WaelioMessageSendOptions = {}) {
         const payload = (messageOverride ?? this.message).trim();
         const to = targetOverride ?? this.target;
+        const room = opts.room ?? this.room;
         const broadcast = opts.broadcast ?? this.broadcast;
-        if (!payload) return; // Silently ignore empty
-        if (!broadcast && !to) {
-            this._emitError(new Error('Missing target for non-broadcast send'));
+
+        if (!payload) return;
+        if (!broadcast && !room && !to) {
+            this._emitError(new Error('Missing target, room, or broadcast attribute for send'));
             return;
         }
+
         const attemptSend = () => {
-            if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
-                this.pendingSend = attemptSend;
-                return;
-            }
             const msg = broadcast
                 ? { type: 'broadcast', payload }
-                : { type: 'route', to, payload };
+                : room
+                    ? { type: 'room-message', roomId: room, payload }
+                    : { type: 'route', to, payload };
+
             try {
-                this.ws.send(JSON.stringify(msg));
-                this._emit('sent', { clientId: this.clientId, to: broadcast ? null : to, payload, broadcast });
+                this.ws?.send(JSON.stringify(msg));
+                this._emit('sent', {
+                    clientId: this.clientId,
+                    to: broadcast || room ? null : to,
+                    room: room || null,
+                    payload,
+                    broadcast,
+                });
             } catch (e) {
                 this._emitError(e instanceof Error ? e : new Error(String(e)));
             }
         };
+
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.registered) {
+            this.pendingQueue.push(attemptSend);
+            return;
+        }
         attemptSend();
     }
 
-    private _handleInbound(raw: any) {
+    private _sendRaw(frame: Record<string, unknown>) {
+        const run = () => {
+            if (this.ws?.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify(frame));
+            }
+        };
+        if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.registered) {
+            this.pendingQueue.push(run);
+            return;
+        }
+        run();
+    }
+
+    private _handleInbound(raw: unknown) {
         let msg: InboundHubMessage;
-        try { msg = JSON.parse(raw); } catch { return; }
+        try {
+            msg = JSON.parse(String(raw)) as InboundHubMessage;
+        } catch {
+            return;
+        }
+
         if (msg.type === 'register-success') {
-            this.clientId = msg.id;
-            // If we have a pending send or send-on=connect, execute
-            if (this.pendingSend) {
-                const fn = this.pendingSend; this.pendingSend = null; fn();
+            this.clientId = String(msg.id);
+            this.registered = true;
+            this._emit('connected', { clientId: this.clientId });
+
+            if (this.room) {
+                this.ws?.send(JSON.stringify({ type: 'join-room', room: this.room }));
+            }
+
+            if (this.pendingQueue.length > 0) {
+                const queued = this.pendingQueue.splice(0);
+                for (const fn of queued) fn();
             } else if (this.sendOn === 'connect' && this.message) {
                 this.send();
             }
+        } else if (msg.type === 'message') {
+            this._emit('message', msg);
+        } else if (msg.type === 'user-list') {
+            this._emit('user-list', msg);
+        } else if (msg.type === 'joined-room') {
+            this._emit('room-joined', msg);
         } else if (msg.type === 'error') {
-            this._emitError(new Error(msg.message || 'Hub error'));
+            this._emitError(new Error(String(msg.message || 'Hub error')));
+        }
+    }
+
+    private _startHeartbeat() {
+        this._stopHeartbeat();
+        this.heartbeatTimer = setInterval(() => {
+            if (this.ws?.readyState === WebSocket.OPEN) {
+                this.ws.send(JSON.stringify({ type: 'ping', ts: Date.now() }));
+            }
+        }, HEARTBEAT_INTERVAL_MS);
+    }
+
+    private _stopHeartbeat() {
+        if (this.heartbeatTimer !== null) {
+            clearInterval(this.heartbeatTimer);
+            this.heartbeatTimer = null;
         }
     }
 
     private _scheduleReconnect() {
         const delay = RETRY_DELAYS[Math.min(this.attempt, RETRY_DELAYS.length - 1)];
         this.attempt++;
-        setTimeout(() => {
+        this.reconnectTimer = setTimeout(() => {
+            this.reconnectTimer = null;
             if (!this.shouldReconnect) return;
             this.connect();
         }, delay);
@@ -178,7 +292,7 @@ class WaelioMessageElement extends HTMLElement {
         return `${proto}//${location.host}`;
     }
 
-    private _emit(name: string, detail: any) {
+    private _emit(name: string, detail: unknown) {
         this.dispatchEvent(new CustomEvent(name, { detail }));
     }
 
@@ -193,7 +307,7 @@ declare global {
     }
 }
 
-if (!customElements.get('waelio-message')) {
+if (typeof customElements !== 'undefined' && !customElements.get('waelio-message')) {
     customElements.define('waelio-message', WaelioMessageElement);
 }
 

@@ -1,85 +1,134 @@
-import type { Server as HttpServer } from 'http';
-import type { IncomingMessage } from 'http';
-import type { Db } from 'mongodb';
-import type { MongoClient } from 'mongodb';
-import type { WebSocket } from 'ws';
-import type { IMessagesCollection } from './types.js';
-
-import { WebSocketServer } from 'ws';
-import { z } from 'zod';
+import crypto from 'node:crypto';
+import type { IncomingMessage, Server as HttpServer } from 'node:http';
+import { WebSocket, WebSocketServer } from 'ws';
 import { createLogger } from './logger.js';
-import { createMongoClient } from './mongoClient.js';
+import { createWebhookDispatcher, type HubWebhookEvent, type WebhookConfig } from './plugins/webhooks.js';
+import {
+    createClientMessageSchema,
+    DEFAULT_MAX_PAYLOAD_BYTES,
+    type ClientMessage,
+    type HistoryQuery,
+    type PresenceUser,
+    type StoredMessage,
+} from './protocol.js';
+import { LocalPubSubAdapter } from './pubsub/local.js';
+import type { PubSubAdapter, PubSubEnvelope } from './pubsub/types.js';
+import { MemoryMessageStore } from './stores/memory.js';
+import { MongoMessageStore } from './stores/mongo.js';
+import type { MessageStore } from './stores/types.js';
 
 const log = createLogger('MessagingHub');
 
 // --- Type Definitions ---
 
-interface HubOptions {
-    mongoURI?: string;
-    /** Shared secret token required in the WebSocket upgrade URL as `?token=<secret>`. When omitted, all connections are accepted. */
-    secret?: string;
+export interface HubAuthResult {
+    /** Stable user identifier (supports multiple simultaneous tabs/devices per userId). */
+    userId: string;
+    /** Optional presence metadata (displayName, avatar, role, status, etc.). */
+    meta?: Record<string, unknown>;
 }
 
-const MAX_PAYLOAD_BYTES = 64 * 1024; // 64 KB
+export interface RateLimitOptions {
+    /** Maximum messages allowed per window per socket. Default: 30. */
+    maxMessages?: number;
+    /** Sliding window length in milliseconds. Default: 10000 (10s). */
+    windowMs?: number;
+}
 
-const SafePayload = z.unknown().superRefine((val, ctx) => {
-    try {
-        if (JSON.stringify(val).length > MAX_PAYLOAD_BYTES) {
-            ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Payload exceeds maximum size.' });
-        }
-    } catch {
-        ctx.addIssue({ code: z.ZodIssueCode.custom, message: 'Payload is not serializable.' });
-    }
-});
-
-const ClientMessageSchema = z.discriminatedUnion('type', [
-    z.object({ type: z.literal('route'), to: z.string().min(1).max(36), payload: SafePayload }),
-    z.object({ type: z.literal('broadcast'), payload: SafePayload }),
-    z.object({ type: z.literal('get-history') }),
-    z.object({ type: z.literal('join-room'), with: z.string().min(1).max(36) }),
-    z.object({ type: z.literal('room-message'), payload: SafePayload }),
-    z.object({ type: z.literal('start-typing') }),
-    z.object({ type: z.literal('stop-typing') }),
-]);
-
-type ClientMessage = z.infer<typeof ClientMessageSchema>;
+export interface HubOptions {
+    /** Optional MongoDB connection string for persistence (shorthand for MongoMessageStore). */
+    mongoURI?: string;
+    /** Pluggable MessageStore adapter (overrides `mongoURI` when provided). */
+    store?: MessageStore;
+    /** Maximum messages stored in memory when using the default MemoryMessageStore. Default: 100. */
+    inMemoryHistoryLimit?: number;
+    /** Pluggable PubSubAdapter for horizontal multi-instance scaling. */
+    pubsub?: PubSubAdapter;
+    /** Pub/Sub channel name. Default: 'waelio:messaging'. */
+    pubsubChannel?: string;
+    /** Shared secret token required as `?token=<secret>` or `Authorization: Bearer <secret>`. */
+    secret?: string;
+    /** Optional allowlist of browser `Origin` headers permitted to connect (e.g. `['https://site-a.com', 'https://site-b.com']`). */
+    allowedOrigins?: string[];
+    /** Custom async authenticator returning `{ userId, meta? }` or `null` to reject with 401. */
+    authenticate?: (req: IncomingMessage) => Promise<HubAuthResult | null> | HubAuthResult | null;
+    /** Maximum serialized payload size in bytes. Default: 65536 (64 KB). */
+    maxPayloadBytes?: number;
+    /** Heartbeat ping interval in ms (0 disables). Default: 30000. */
+    heartbeatIntervalMs?: number;
+    /** Per-socket message rate limiting. */
+    rateLimit?: RateLimitOptions;
+    /** Optional WebSocket upgrade path (e.g. '/ws'). Omit to accept on any path. */
+    path?: string;
+    /** Optional outgoing webhooks for hub events (signed with HMAC-SHA256 when secret is set). */
+    webhooks?: WebhookConfig | WebhookConfig[];
+    /** Lifecycle hook called when a user connects (first active socket). */
+    onConnect?: (user: PresenceUser) => void | Promise<void>;
+    /** Lifecycle hook called when a user disconnects (last active socket closed). */
+    onDisconnect?: (userId: string) => void | Promise<void>;
+    /** Lifecycle hook called whenever a message is persisted and routed. */
+    onMessage?: (message: StoredMessage) => void | Promise<void>;
+}
 
 interface ExtendedWebSocket extends WebSocket {
     clientId: string;
-    roomId: string | null;
+    socketId: string;
+    activeRoomId: string | null;
+    rooms: Set<string>;
     isAlive: boolean;
     msgCount: number;
     rateLimitWindowStart: number;
 }
 
-interface Message {
-    _id?: any;
-    senderId: string;
-    recipientId?: string;
-    roomId?: string;
-    payload: any;
-    isBroadcast: boolean;
-    timestamp: Date;
+const DEFAULT_HEARTBEAT_INTERVAL_MS = 30_000;
+const DEFAULT_RATE_LIMIT_MAX_MESSAGES = 30;
+const DEFAULT_RATE_LIMIT_WINDOW_MS = 10_000;
+const DEFAULT_IN_MEMORY_HISTORY_LIMIT = 100;
+const DEFAULT_PUBSUB_CHANNEL = 'waelio:messaging';
+
+function timingSafeTokenEquals(provided: string | null | undefined, expected: string): boolean {
+    if (!provided) return false;
+    const a = Buffer.from(provided);
+    const b = Buffer.from(expected);
+    return a.length === b.length && crypto.timingSafeEqual(a, b);
 }
 
-const DB_HISTORY_LIMIT = 1000;
-const IN_MEMORY_HISTORY_LIMIT = 100;
-const DB_NAME = 'messagingApp';
-const HEARTBEAT_INTERVAL_MS = 30_000;
-const RATE_LIMIT_MAX_MESSAGES = 30;  // max messages per window
-const RATE_LIMIT_WINDOW_MS = 10_000; // 10 second window
+function extractRequestToken(req: IncomingMessage): string | null {
+    const authHeader = req.headers.authorization;
+    if (typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')) {
+        const bearer = authHeader.slice(7).trim();
+        if (bearer) return bearer;
+    }
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    return url.searchParams.get('token');
+}
 
 export class MessagingHub {
-    /**
-     * @param {import('http').Server} httpServer The HTTP server to attach the WebSocket server to.
-     * @param {HubOptions} [options={}]
-     * @param {string} [options.mongoURI] Optional MongoDB connection string for message persistence.
-     */
-    private mongoURI?: string;
-    private secret?: string;
-    private mongoClient: MongoClient | null;
-    private messagesCollection: IMessagesCollection<Message> | null;
-    private clients: Map<string, ExtendedWebSocket> = new Map();
+    private readonly instanceId = crypto.randomUUID();
+    private readonly options: HubOptions;
+    private readonly maxPayloadBytes: number;
+    private readonly heartbeatIntervalMs: number;
+    private readonly rateLimitMaxMessages: number;
+    private readonly rateLimitWindowMs: number;
+    private readonly pubsubChannel: string;
+    private readonly messageSchema: ReturnType<typeof createClientMessageSchema>;
+    private readonly dispatchWebhook: ((event: HubWebhookEvent) => Promise<void>) | null;
+
+    private store: MessageStore;
+    private pubsub: PubSubAdapter;
+    private unsubscribePubSub: (() => Promise<void> | void) | null = null;
+
+    /** Supports multiple simultaneous connections (tabs/devices) per userId. */
+    private socketsByUser = new Map<string, Set<ExtendedWebSocket>>();
+    private userMeta = new Map<string, Record<string, unknown>>();
+    private userConnectedAt = new Map<string, number>();
+
+    /** Room membership: roomId -> Set of userIds. */
+    private rooms = new Map<string, Set<string>>();
+    /** Pair rooms created via legacy `{ with: partnerId }` so `partner-left-room` semantics stay intact. */
+    private pairRooms = new Set<string>();
+
+    private pendingAuth = new WeakMap<IncomingMessage, HubAuthResult>();
     private wss: WebSocketServer;
     private heartbeatInterval: ReturnType<typeof setInterval> | null = null;
     public ready: Promise<void>;
@@ -89,348 +138,970 @@ export class MessagingHub {
             throw new Error('An HTTP server instance is required.');
         }
 
-        this.mongoURI = options.mongoURI;
-        this.secret = options.secret;
-        // Defer MongoClient construction to _setupPersistence so invalid URIs don't crash the app
-        this.mongoClient = null;
-        this.messagesCollection = null;
+        this.options = options;
+        this.maxPayloadBytes = options.maxPayloadBytes ?? DEFAULT_MAX_PAYLOAD_BYTES;
+        this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS;
+        this.rateLimitMaxMessages = options.rateLimit?.maxMessages ?? DEFAULT_RATE_LIMIT_MAX_MESSAGES;
+        this.rateLimitWindowMs = options.rateLimit?.windowMs ?? DEFAULT_RATE_LIMIT_WINDOW_MS;
+        this.pubsubChannel = options.pubsubChannel ?? DEFAULT_PUBSUB_CHANNEL;
+        this.messageSchema = createClientMessageSchema(this.maxPayloadBytes);
+        this.dispatchWebhook = options.webhooks ? createWebhookDispatcher(options.webhooks) : null;
 
-        const verifyClient = this.secret
+        this.store = options.store ?? new MemoryMessageStore({
+            maxMessages: options.inMemoryHistoryLimit ?? DEFAULT_IN_MEMORY_HISTORY_LIMIT,
+        });
+        this.pubsub = options.pubsub ?? new LocalPubSubAdapter();
+
+        const hasAuth = Boolean(
+            options.secret ||
+            options.authenticate ||
+            (options.allowedOrigins && options.allowedOrigins.length > 0),
+        );
+        const verifyClient = hasAuth
             ? (info: { req: IncomingMessage }, cb: (res: boolean, code?: number, message?: string) => void) => {
-                const url = new URL(info.req.url ?? '/', 'http://localhost');
-                const token = url.searchParams.get('token');
-                if (token === this.secret) {
-                    cb(true);
-                } else {
-                    log.warn('Rejected unauthorized connection attempt.');
-                    cb(false, 401, 'Unauthorized');
-                }
+                void this._verifyClient(info.req, cb);
             }
             : undefined;
 
-        this.wss = new WebSocketServer({ server: httpServer, verifyClient });
+        this.wss = new WebSocketServer({
+            server: httpServer,
+            path: options.path,
+            verifyClient,
+        });
 
         this.ready = this._initialize();
     }
 
+    private async _verifyClient(
+        req: IncomingMessage,
+        cb: (res: boolean, code?: number, message?: string) => void,
+    ): Promise<void> {
+        try {
+            if (this.options.allowedOrigins && this.options.allowedOrigins.length > 0) {
+                const origin = req.headers.origin;
+                if (origin && !this.options.allowedOrigins.includes(origin)) {
+                    log.warn({ origin }, 'Rejected connection from disallowed origin.');
+                    cb(false, 403, 'Origin not allowed');
+                    return;
+                }
+            }
+
+            if (this.options.secret) {
+                const token = extractRequestToken(req);
+                if (!timingSafeTokenEquals(token, this.options.secret)) {
+                    log.warn('Rejected unauthorized connection attempt.');
+                    cb(false, 401, 'Unauthorized');
+                    return;
+                }
+            }
+
+            if (this.options.authenticate) {
+                const authResult = await this.options.authenticate(req);
+                if (!authResult || !authResult.userId) {
+                    log.warn('Rejected connection via custom authenticator.');
+                    cb(false, 401, 'Unauthorized');
+                    return;
+                }
+                this.pendingAuth.set(req, authResult);
+            }
+
+            cb(true);
+        } catch (err) {
+            log.error({ err }, 'Authentication error during WebSocket handshake.');
+            cb(false, 401, 'Unauthorized');
+        }
+    }
+
     private async _initialize(): Promise<void> {
         await this._setupPersistence();
-        this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) => this._handleConnection(ws as ExtendedWebSocket, req));
-        this.heartbeatInterval = setInterval(() => this._pingClients(), HEARTBEAT_INTERVAL_MS);
+        this.unsubscribePubSub = await this.pubsub.subscribe(this.pubsubChannel, (envelope) => {
+            if (envelope.originId === this.instanceId) return;
+            this._deliverEnvelopeLocally(envelope);
+        });
+
+        this.wss.on('connection', (ws: WebSocket, req: IncomingMessage) =>
+            this._handleConnection(ws as ExtendedWebSocket, req),
+        );
+
+        if (this.heartbeatIntervalMs > 0) {
+            this.heartbeatInterval = setInterval(() => this._pingClients(), this.heartbeatIntervalMs);
+            if (typeof this.heartbeatInterval.unref === 'function') {
+                this.heartbeatInterval.unref();
+            }
+        }
+
         log.info('WebSocket server is attached and running.');
     }
 
-    private _pingClients(): void {
-        for (const ws of this.clients.values()) {
-            if (!ws.isAlive) {
-                log.warn({ clientId: ws.clientId }, 'Client did not respond to ping — terminating.');
-                ws.terminate();
-                return;
+    private async _setupPersistence(): Promise<void> {
+        if (this.options.store) {
+            if (this.options.store.ready) {
+                await this.options.store.ready;
             }
-            ws.isAlive = false;
-            ws.ping();
+            return;
         }
-    }
 
-    private async _setupPersistence() {
-        if (this.mongoURI) {
+        if (this.options.mongoURI) {
             try {
-                this.mongoClient = createMongoClient(this.mongoURI);
-                await this.mongoClient.connect();
-                log.info('Connected to MongoDB.');
-                const db: Db = this.mongoClient.db(DB_NAME);
-                this.messagesCollection = db.collection('messages');
+                const mongoStore = new MongoMessageStore({ uri: this.options.mongoURI });
+                await mongoStore.ready;
+                this.store = mongoStore;
+                return;
             } catch (err) {
                 log.error({ err }, 'Could not connect to MongoDB. Falling back to in-memory store.');
-                this._setupInMemoryStore();
             }
         } else {
             log.warn('No mongoURI provided. Running in IN-MEMORY mode.');
-            this._setupInMemoryStore();
+        }
+
+        this.store = new MemoryMessageStore({
+            maxMessages: this.options.inMemoryHistoryLimit ?? DEFAULT_IN_MEMORY_HISTORY_LIMIT,
+        });
+    }
+
+    private _pingClients(): void {
+        for (const sockets of this.socketsByUser.values()) {
+            for (const ws of sockets) {
+                if (!ws.isAlive) {
+                    log.warn({ clientId: ws.clientId, socketId: ws.socketId }, 'Client did not respond to ping — terminating.');
+                    ws.terminate();
+                    continue;
+                }
+                ws.isAlive = false;
+                if (ws.readyState === WebSocket.OPEN) {
+                    ws.ping();
+                }
+            }
         }
     }
 
-    private _setupInMemoryStore() {
-        const inMemoryMessages: Message[] = [];
-        this.messagesCollection = { // Mocking the Collection interface for in-memory operations
-            insertOne: async (message: Message) => {
-                message._id = crypto.randomUUID();
-                inMemoryMessages.push(message);
-                if (inMemoryMessages.length > IN_MEMORY_HISTORY_LIMIT) {
-                    inMemoryMessages.shift();
-                }
-                return { acknowledged: true, insertedId: message._id };
-            },
-            find: (query: any = {}) => {
-                let filtered: Message[] = query.$or
-                    ? (() => {
-                        const ids: string[] = (query.$or as any[]).flatMap((c: any) => Object.values(c) as string[]);
-                        return inMemoryMessages.filter(m => m.isBroadcast || ids.includes(m.senderId) || ids.includes(m.recipientId ?? ''));
-                    })()
-                    : [...inMemoryMessages];
-
-                return {
-                    sort: (spec: Record<string, 1 | -1>) => {
-                        const [field, dir] = Object.entries(spec)[0] ?? ['timestamp', 1 as const];
-                        filtered = [...filtered].sort((a: any, b: any) => {
-                            const av = a[field] instanceof Date ? (a[field] as Date).getTime() : a[field];
-                            const bv = b[field] instanceof Date ? (b[field] as Date).getTime() : b[field];
-                            return dir === 1 ? av - bv : bv - av;
-                        });
-                        return {
-                            limit: (n: number) => ({
-                                toArray: () => Promise.resolve(filtered.slice(0, n))
-                            })
-                        };
-                    }
-                };
-            }
-        };
+    private _send(ws: WebSocket, payload: string | Record<string, unknown>): boolean {
+        if (ws.readyState !== WebSocket.OPEN) return false;
+        try {
+            const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+            ws.send(raw);
+            return true;
+        } catch (err) {
+            log.warn({ err }, 'Failed to send WebSocket message.');
+            return false;
+        }
     }
 
-    private _handleConnection(ws: ExtendedWebSocket, req: IncomingMessage) {
-        const clientId = crypto.randomUUID();
+    private _sendToUserLocal(userId: string, payload: string | Record<string, unknown>): boolean {
+        const sockets = this.socketsByUser.get(userId);
+        if (!sockets || sockets.size === 0) return false;
+        const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        let delivered = false;
+        for (const ws of sockets) {
+            if (this._send(ws, raw)) {
+                delivered = true;
+            }
+        }
+        return delivered;
+    }
+
+    private _sendToRoomLocal(
+        roomId: string,
+        payload: string | Record<string, unknown>,
+        excludeUserId?: string,
+    ): number {
+        const members = this.rooms.get(roomId);
+        if (!members || members.size === 0) return 0;
+        const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        let count = 0;
+        for (const memberId of members) {
+            if (excludeUserId && memberId === excludeUserId) continue;
+            if (this._sendToUserLocal(memberId, raw)) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    private _broadcastLocal(payload: string | Record<string, unknown>, excludeUserId?: string): void {
+        const raw = typeof payload === 'string' ? payload : JSON.stringify(payload);
+        for (const userId of this.socketsByUser.keys()) {
+            if (excludeUserId && userId === excludeUserId) continue;
+            this._sendToUserLocal(userId, raw);
+        }
+    }
+
+    private _deliverEnvelopeLocally(envelope: PubSubEnvelope): void {
+        if (envelope.kind === 'direct' && envelope.target) {
+            this._sendToUserLocal(envelope.target, envelope.message);
+        } else if (envelope.kind === 'room' && envelope.target) {
+            this._sendToRoomLocal(envelope.target, envelope.message, envelope.excludeUserId);
+        } else if (envelope.kind === 'broadcast') {
+            this._broadcastLocal(envelope.message, envelope.excludeUserId);
+        }
+    }
+
+    private _publishRemote(envelope: Omit<PubSubEnvelope, 'originId'>): void {
+        void this.pubsub
+            .publish(this.pubsubChannel, { ...envelope, originId: this.instanceId })
+            .catch((err) => log.error({ err }, 'PubSub publish failed.'));
+    }
+
+    private _emitWebhook(event: HubWebhookEvent['event'], data: Record<string, unknown>): void {
+        if (!this.dispatchWebhook) return;
+        void this.dispatchWebhook({
+            event,
+            timestamp: new Date().toISOString(),
+            data,
+        });
+    }
+
+    private _handleConnection(ws: ExtendedWebSocket, req: IncomingMessage): void {
+        const auth = this.pendingAuth.get(req);
+        const clientId = auth?.userId ?? crypto.randomUUID();
         const clientIp = req.socket.remoteAddress;
-        log.info({ clientId, clientIp }, 'New client connected.');
 
         ws.clientId = clientId;
+        ws.socketId = crypto.randomUUID();
+        ws.activeRoomId = null;
+        ws.rooms = new Set<string>();
         ws.isAlive = true;
         ws.msgCount = 0;
         ws.rateLimitWindowStart = Date.now();
-        this.clients.set(clientId, ws);
-        ws.roomId = null;
 
-        ws.on('pong', () => { ws.isAlive = true; });
+        const existingSockets = this.socketsByUser.get(clientId);
+        const isFirstConnectionForUser = !existingSockets || existingSockets.size === 0;
 
-        ws.send(JSON.stringify({ type: 'register-success', id: clientId }));
+        if (!existingSockets) {
+            this.socketsByUser.set(clientId, new Set([ws]));
+            this.userConnectedAt.set(clientId, Date.now());
+        } else {
+            existingSockets.add(ws);
+        }
+
+        if (auth?.meta) {
+            this.userMeta.set(clientId, { ...(this.userMeta.get(clientId) ?? {}), ...auth.meta });
+        }
+
+        log.info({ clientId, socketId: ws.socketId, clientIp }, 'New client connected.');
+
+        ws.on('pong', () => {
+            ws.isAlive = true;
+        });
+
+        const meta = this.userMeta.get(clientId);
+        this._send(ws, {
+            type: 'register-success',
+            id: clientId,
+            ...(meta ? { meta } : {}),
+        });
+
         this._broadcastClientList();
-        // Notify other clients a user joined (no persistence, lightweight system event)
-        this._broadcastToOthers(clientId, JSON.stringify({ type: 'user-joined', id: clientId, ts: Date.now() }));
+
+        if (isFirstConnectionForUser) {
+            const ts = Date.now();
+            this._broadcastLocal(
+                { type: 'user-joined', id: clientId, ts, ...(meta ? { meta } : {}) },
+                clientId,
+            );
+            this._emitWebhook('user-joined', { userId: clientId, meta });
+
+            if (this.options.onConnect) {
+                const presence = this.getPresence().find((p) => p.id === clientId);
+                if (presence) {
+                    void Promise.resolve(this.options.onConnect(presence)).catch((err) =>
+                        log.error({ err }, 'onConnect hook error.'),
+                    );
+                }
+            }
+        }
 
         ws.on('message', (rawData) => {
-            const now = Date.now();
-            if (now - ws.rateLimitWindowStart > RATE_LIMIT_WINDOW_MS) {
-                ws.msgCount = 0;
-                ws.rateLimitWindowStart = now;
-            }
-            if (++ws.msgCount > RATE_LIMIT_MAX_MESSAGES) {
-                ws.send(JSON.stringify({ type: 'error', message: 'Rate limit exceeded. Slow down.' }));
-                return;
-            }
             let parsed: unknown;
             try {
                 parsed = JSON.parse(rawData.toString());
             } catch {
-                ws.send(JSON.stringify({ type: 'error', message: 'Invalid JSON format.' }));
+                this._send(ws, { type: 'error', message: 'Invalid JSON format.' });
                 return;
             }
-            const result = ClientMessageSchema.safeParse(parsed);
+
+            // Application-level heartbeat pings bypass rate limiting
+            if (
+                typeof parsed === 'object' &&
+                parsed !== null &&
+                (parsed as { type?: unknown }).type === 'ping'
+            ) {
+                const ts = typeof (parsed as { ts?: unknown }).ts === 'number'
+                    ? (parsed as { ts: number }).ts
+                    : Date.now();
+                ws.isAlive = true;
+                this._send(ws, { type: 'pong', ts });
+                return;
+            }
+
+            const now = Date.now();
+            if (now - ws.rateLimitWindowStart > this.rateLimitWindowMs) {
+                ws.msgCount = 0;
+                ws.rateLimitWindowStart = now;
+            }
+            if (++ws.msgCount > this.rateLimitMaxMessages) {
+                this._send(ws, { type: 'error', message: 'Rate limit exceeded. Slow down.' });
+                return;
+            }
+
+            const result = this.messageSchema.safeParse(parsed);
             if (!result.success) {
-                ws.send(JSON.stringify({ type: 'error', message: 'Invalid message format.', details: result.error.issues.map(i => i.message) }));
+                this._send(ws, {
+                    type: 'error',
+                    message: 'Invalid message format.',
+                    details: result.error.issues.map((i) => i.message),
+                });
                 return;
             }
+
             this._handleClientMessage(ws, result.data);
         });
 
         ws.on('close', () => this._handleDisconnection(ws));
-        ws.on('error', (err) => log.error({ err }, 'WebSocket error.'));
+        ws.on('error', (err) => log.error({ err, clientId }, 'WebSocket error.'));
     }
 
-    private _handleDisconnection(ws: ExtendedWebSocket) {
+    private _handleDisconnection(ws: ExtendedWebSocket): void {
         const clientId = ws.clientId;
         if (!clientId) return;
 
-        this.clients.delete(clientId);
-        log.info({ clientId }, 'Client disconnected.');
-        this._broadcastClientList();
-        // Notify others this user left
-        this._broadcastToOthers(clientId, JSON.stringify({ type: 'user-left', id: clientId, ts: Date.now() }));
+        const sockets = this.socketsByUser.get(clientId);
+        if (sockets) {
+            sockets.delete(ws);
+        }
 
-        if (ws.roomId) {
-            const otherParticipant = this._findOtherParticipant(ws.clientId, ws.roomId);
-            if (otherParticipant) {
-                otherParticipant.send(JSON.stringify({ type: 'partner-left-room', roomId: ws.roomId }));
-                otherParticipant.roomId = null;
+        // If user still has another active tab/device connected, keep them online
+        if (sockets && sockets.size > 0) {
+            log.info({ clientId, socketId: ws.socketId, remaining: sockets.size }, 'Client socket closed.');
+            this._broadcastClientList();
+            return;
+        }
+
+        this.socketsByUser.delete(clientId);
+        this.userMeta.delete(clientId);
+        this.userConnectedAt.delete(clientId);
+
+        log.info({ clientId }, 'Client disconnected.');
+
+        // Leave all rooms this user belonged to
+        for (const [roomId, members] of Array.from(this.rooms.entries())) {
+            if (!members.has(clientId)) continue;
+            this._removeUserFromRoom(clientId, roomId, true);
+        }
+
+        this._broadcastClientList();
+        this._broadcastLocal({ type: 'user-left', id: clientId, ts: Date.now() }, clientId);
+        this._broadcastLocal({ type: 'user-stopped-typing', id: clientId }, clientId);
+
+        this._emitWebhook('user-left', { userId: clientId });
+        if (this.options.onDisconnect) {
+            void Promise.resolve(this.options.onDisconnect(clientId)).catch((err) =>
+                log.error({ err }, 'onDisconnect hook error.'),
+            );
+        }
+    }
+
+    private _removeUserFromRoom(userId: string, roomId: string, isDisconnect: boolean): void {
+        const members = this.rooms.get(roomId);
+        if (!members || !members.has(userId)) return;
+
+        members.delete(userId);
+
+        const userSockets = this.socketsByUser.get(userId);
+        if (userSockets) {
+            for (const s of userSockets) {
+                s.rooms.delete(roomId);
+                if (s.activeRoomId === roomId) {
+                    s.activeRoomId = s.rooms.values().next().value ?? null;
+                }
             }
         }
 
-        const stopTypingMessage = { type: 'user-stopped-typing', id: clientId };
-        this._broadcastToOthers(clientId, JSON.stringify(stopTypingMessage));
+        const remainingMembers = Array.from(members);
+
+        if (this.pairRooms.has(roomId)) {
+            for (const otherId of remainingMembers) {
+                this._sendToUserLocal(otherId, { type: 'partner-left-room', roomId });
+                const otherSockets = this.socketsByUser.get(otherId);
+                if (otherSockets) {
+                    for (const s of otherSockets) {
+                        s.rooms.delete(roomId);
+                        if (s.activeRoomId === roomId) {
+                            s.activeRoomId = null;
+                        }
+                    }
+                }
+            }
+            this.rooms.delete(roomId);
+            this.pairRooms.delete(roomId);
+        } else {
+            if (remainingMembers.length === 0) {
+                this.rooms.delete(roomId);
+            } else {
+                this._sendToRoomLocal(roomId, {
+                    type: 'room-user-left',
+                    roomId,
+                    id: userId,
+                    members: remainingMembers,
+                    ts: Date.now(),
+                });
+            }
+        }
+
+        this._emitWebhook('room-left', { userId, roomId, isDisconnect });
     }
 
-    async shutdown() {
+    async shutdown(): Promise<void> {
         log.info('Shutting down gracefully...');
         if (this.heartbeatInterval) {
             clearInterval(this.heartbeatInterval);
             this.heartbeatInterval = null;
         }
+
+        if (this.unsubscribePubSub) {
+            await this.unsubscribePubSub();
+            this.unsubscribePubSub = null;
+        }
+
         const shutdownMessage = JSON.stringify({ type: 'info', message: 'Server is shutting down.' });
-        for (const clientWs of this.clients.values()) {
-            clientWs.send(shutdownMessage, () => (clientWs as WebSocket).close(1000, 'Server Shutdown'));
-        }
-        this.clients.clear();
-
-        if (this.mongoClient) {
-            await this.mongoClient.close();
-            log.info('MongoDB connection closed.');
-        }
-
-        this.wss.close(() => log.info('WebSocket server closed.'));
-    }
-
-    private _broadcastClientList() {
-        const clientList = Array.from(this.clients.keys());
-        const message = { type: 'user-list', users: clientList };
-        const messageString = JSON.stringify(message);
-        for (const clientWs of this.clients.values()) {
-            clientWs.send(messageString);
-        }
-    }
-
-    private _broadcastToOthers(senderId: string, messageString: string) {
-        for (const [id, clientWs] of this.clients.entries()) {
-            if (id !== senderId) {
-                clientWs.send(messageString);
+        for (const sockets of this.socketsByUser.values()) {
+            for (const clientWs of sockets) {
+                if (clientWs.readyState === WebSocket.OPEN) {
+                    clientWs.send(shutdownMessage, () => clientWs.close(1000, 'Server Shutdown'));
+                } else {
+                    clientWs.terminate();
+                }
             }
         }
+
+        this.socketsByUser.clear();
+        this.userMeta.clear();
+        this.userConnectedAt.clear();
+        this.rooms.clear();
+        this.pairRooms.clear();
+
+        if (this.store.close) {
+            await this.store.close();
+        }
+        if (this.pubsub.close) {
+            await this.pubsub.close();
+        }
+
+        await new Promise<void>((resolve) => {
+            this.wss.close(() => {
+                log.info('WebSocket server closed.');
+                resolve();
+            });
+        });
     }
 
-    private _getRoomId(id1: string, id2: string): string {
+    private _broadcastClientList(): void {
+        const users = this.getConnectedUsers();
+        const presence = this.getPresence();
+        this._broadcastLocal({ type: 'user-list', users, presence });
+    }
+
+    private _getPairRoomId(id1: string, id2: string): string {
         return [id1, id2].sort().join('-');
     }
 
-    private _findOtherParticipant(ownId: string, roomId: string): ExtendedWebSocket | undefined {
-        for (const client of this.clients.values()) {
-            if (client.roomId === roomId && client.clientId !== ownId) {
-                return client;
-            }
+    private _persistAndNotify(message: StoredMessage): void {
+        void this.store
+            .save(message)
+            .catch((err: unknown) => log.error({ err }, 'Error saving message.'));
+
+        this._emitWebhook('message', {
+            id: message.id ?? message._id,
+            senderId: message.senderId,
+            recipientId: message.recipientId ?? null,
+            roomId: message.roomId ?? null,
+            payload: message.payload,
+            isBroadcast: message.isBroadcast,
+            timestamp: message.timestamp.toISOString(),
+        });
+
+        if (this.options.onMessage) {
+            void Promise.resolve(this.options.onMessage(message)).catch((err) =>
+                log.error({ err }, 'onMessage hook error.'),
+            );
         }
     }
 
-    private _handleClientMessage(ws: ExtendedWebSocket, message: ClientMessage) {
+    private _handleClientMessage(ws: ExtendedWebSocket, message: ClientMessage): void {
         log.debug({ type: message.type, senderId: ws.clientId }, 'Received message.');
         const senderId = ws.clientId;
 
         switch (message.type) {
             case 'route': {
-                const destinationWs = this.clients.get(message.to);
-                if (destinationWs) {
-                    const outboundMessage = { type: 'message', from: senderId, payload: message.payload };
-                    const dbMessage: Message = { senderId, recipientId: message.to, payload: message.payload, isBroadcast: false, timestamp: new Date() };
-                    this.messagesCollection?.insertOne(dbMessage).catch((err: unknown) => log.error({ err }, 'Error saving routed message.'));
-                    destinationWs.send(JSON.stringify(outboundMessage));
-                } else {
-                    ws.send(JSON.stringify({ type: 'error', message: `Client '${message.to}' not found.` }));
+                const timestamp = new Date();
+                const messageId = crypto.randomUUID();
+                const outboundMessage = {
+                    type: 'message',
+                    id: messageId,
+                    from: senderId,
+                    to: message.to,
+                    payload: message.payload,
+                    timestamp: timestamp.toISOString(),
+                };
+
+                const deliveredLocally = this._sendToUserLocal(message.to, outboundMessage);
+                if (!deliveredLocally) {
+                    this._send(ws, {
+                        type: 'error',
+                        message: `Client '${message.to}' not found.`,
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
+                    return;
+                }
+
+                this._publishRemote({ kind: 'direct', target: message.to, message: outboundMessage });
+                this._persistAndNotify({
+                    _id: messageId,
+                    id: messageId,
+                    senderId,
+                    recipientId: message.to,
+                    payload: message.payload,
+                    isBroadcast: false,
+                    timestamp,
+                });
+
+                if (message.ackId) {
+                    this._send(ws, {
+                        type: 'ack',
+                        ackId: message.ackId,
+                        ok: true,
+                        messageId,
+                        timestamp: timestamp.toISOString(),
+                    });
                 }
                 break;
             }
 
             case 'broadcast': {
-                const broadcastMessage = { type: 'message', from: senderId, payload: message.payload, isBroadcast: true };
-                const dbBroadcastMessage: Message = { senderId, payload: message.payload, isBroadcast: true, timestamp: new Date() };
-                this.messagesCollection?.insertOne(dbBroadcastMessage).catch((err: unknown) => log.error({ err }, 'Error saving broadcast message.'));
-                this._broadcastToOthers(senderId, JSON.stringify(broadcastMessage));
+                const timestamp = new Date();
+                const messageId = crypto.randomUUID();
+                const broadcastMessage = {
+                    type: 'message',
+                    id: messageId,
+                    from: senderId,
+                    payload: message.payload,
+                    isBroadcast: true,
+                    timestamp: timestamp.toISOString(),
+                };
+
+                this._persistAndNotify({
+                    _id: messageId,
+                    id: messageId,
+                    senderId,
+                    payload: message.payload,
+                    isBroadcast: true,
+                    timestamp,
+                });
+
+                this._broadcastLocal(broadcastMessage, senderId);
+                this._publishRemote({ kind: 'broadcast', excludeUserId: senderId, message: broadcastMessage });
+
+                if (message.ackId) {
+                    this._send(ws, {
+                        type: 'ack',
+                        ackId: message.ackId,
+                        ok: true,
+                        messageId,
+                        timestamp: timestamp.toISOString(),
+                    });
+                }
                 break;
             }
 
             case 'get-history': {
                 if (!senderId) return;
-                const query = { $or: [{ recipientId: senderId }, { senderId: senderId }, { isBroadcast: true }] };
-                const historyLimit = this.mongoClient ? DB_HISTORY_LIMIT : IN_MEMORY_HISTORY_LIMIT;
-                this.messagesCollection?.find(query).sort({ timestamp: 1 }).limit(historyLimit).toArray()
-                    .then((history: any) => ws.send(JSON.stringify({ type: 'message-history', history })))
+                this.store
+                    .getHistory({
+                        userId: senderId,
+                        roomId: message.roomId,
+                        withUser: message.withUser,
+                        before: message.before,
+                        limit: message.limit,
+                    })
+                    .then((history) => {
+                        this._send(ws, {
+                            type: 'message-history',
+                            history,
+                            ...(message.ackId ? { ackId: message.ackId } : {}),
+                        });
+                    })
                     .catch((err: unknown) => {
                         log.error({ err, senderId }, 'Error fetching message history.');
-                        ws.send(JSON.stringify({ type: 'error', message: 'Failed to retrieve message history.' }));
+                        this._send(ws, {
+                            type: 'error',
+                            message: 'Failed to retrieve message history.',
+                            ...(message.ackId ? { ackId: message.ackId } : {}),
+                        });
                     });
                 break;
             }
 
             case 'start-typing': {
-                this._broadcastToOthers(senderId, JSON.stringify({ type: 'user-typing', id: senderId }));
+                const typingEvent = {
+                    type: 'user-typing',
+                    id: senderId,
+                    ...(message.roomId ? { roomId: message.roomId } : {}),
+                    ...(message.to ? { to: message.to } : {}),
+                };
+                if (message.to) {
+                    this._sendToUserLocal(message.to, typingEvent);
+                } else if (message.roomId) {
+                    this._sendToRoomLocal(message.roomId, typingEvent, senderId);
+                } else {
+                    this._broadcastLocal(typingEvent, senderId);
+                }
                 break;
             }
 
             case 'stop-typing': {
-                this._broadcastToOthers(senderId, JSON.stringify({ type: 'user-stopped-typing', id: senderId }));
+                const stoppedEvent = {
+                    type: 'user-stopped-typing',
+                    id: senderId,
+                    ...(message.roomId ? { roomId: message.roomId } : {}),
+                    ...(message.to ? { to: message.to } : {}),
+                };
+                if (message.to) {
+                    this._sendToUserLocal(message.to, stoppedEvent);
+                } else if (message.roomId) {
+                    this._sendToRoomLocal(message.roomId, stoppedEvent, senderId);
+                } else {
+                    this._broadcastLocal(stoppedEvent, senderId);
+                }
                 break;
             }
 
             case 'join-room': {
+                // Multi-user named room mode: { type: 'join-room', room: 'general' }
+                if (message.room) {
+                    const roomId = message.room;
+                    let members = this.rooms.get(roomId);
+                    if (!members) {
+                        members = new Set<string>();
+                        this.rooms.set(roomId, members);
+                    }
+                    const alreadyMember = members.has(senderId);
+                    members.add(senderId);
+
+                    const senderSockets = this.socketsByUser.get(senderId);
+                    if (senderSockets) {
+                        for (const s of senderSockets) {
+                            s.rooms.add(roomId);
+                            s.activeRoomId = roomId;
+                        }
+                    }
+
+                    const memberList = Array.from(members);
+                    this._send(ws, {
+                        type: 'joined-room',
+                        roomId,
+                        members: memberList,
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
+
+                    if (!alreadyMember) {
+                        this._sendToRoomLocal(
+                            roomId,
+                            {
+                                type: 'room-user-joined',
+                                roomId,
+                                id: senderId,
+                                members: memberList,
+                                ts: Date.now(),
+                            },
+                            senderId,
+                        );
+                        this._emitWebhook('room-joined', { userId: senderId, roomId, members: memberList });
+                    }
+                    log.info({ senderId, roomId }, 'Client joined named room.');
+                    break;
+                }
+
+                // Legacy 1:1 pair room mode: { type: 'join-room', with: partnerId }
                 const partnerId = message.with;
                 if (!partnerId || partnerId === senderId) {
-                    ws.send(JSON.stringify({ type: 'error', message: 'Invalid partner ID.' }));
+                    this._send(ws, {
+                        type: 'error',
+                        message: 'Invalid partner ID.',
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
                     return;
                 }
-                const partnerWs = this.clients.get(partnerId);
-                if (!partnerWs) {
-                    ws.send(JSON.stringify({ type: 'error', message: `User '${partnerId}' is not online.` }));
+                if (!this.socketsByUser.has(partnerId)) {
+                    this._send(ws, {
+                        type: 'error',
+                        message: `User '${partnerId}' is not online.`,
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
                     return;
                 }
-                const roomId = this._getRoomId(senderId, partnerId);
-                ws.roomId = roomId;
-                partnerWs.roomId = roomId;
-                ws.send(JSON.stringify({ type: 'joined-room', roomId, with: partnerId }));
-                partnerWs.send(JSON.stringify({ type: 'joined-room', roomId, with: senderId }));
+
+                const roomId = this._getPairRoomId(senderId, partnerId);
+                this.pairRooms.add(roomId);
+                this.rooms.set(roomId, new Set([senderId, partnerId]));
+
+                for (const uid of [senderId, partnerId]) {
+                    const userSockets = this.socketsByUser.get(uid);
+                    if (userSockets) {
+                        for (const s of userSockets) {
+                            s.rooms.add(roomId);
+                            s.activeRoomId = roomId;
+                        }
+                    }
+                }
+
+                const memberList = [senderId, partnerId];
+                this._send(ws, {
+                    type: 'joined-room',
+                    roomId,
+                    with: partnerId,
+                    members: memberList,
+                    ...(message.ackId ? { ackId: message.ackId } : {}),
+                });
+                this._sendToUserLocal(partnerId, {
+                    type: 'joined-room',
+                    roomId,
+                    with: senderId,
+                    members: memberList,
+                });
+                this._emitWebhook('room-joined', { userId: senderId, partnerId, roomId, members: memberList });
                 log.info({ senderId, partnerId, roomId }, 'Clients joined room.');
                 break;
             }
 
-            case 'room-message': {
-                if (!ws.roomId) {
-                    ws.send(JSON.stringify({ type: 'error', message: 'You are not in a room.' }));
+            case 'leave-room': {
+                const roomId = message.roomId ?? ws.activeRoomId;
+                if (!roomId || !this.rooms.get(roomId)?.has(senderId)) {
+                    this._send(ws, {
+                        type: 'error',
+                        message: 'You are not in that room.',
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
                     return;
                 }
-                const dbRoomMessage: Message = { senderId, roomId: ws.roomId, payload: message.payload, isBroadcast: false, timestamp: new Date() };
-                this.messagesCollection?.insertOne(dbRoomMessage).catch((err: unknown) => log.error({ err }, 'Error saving room message.'));
-                const otherParticipant = this._findOtherParticipant(senderId, ws.roomId);
-                if (otherParticipant) {
-                    const roomMessage = { type: 'message', from: senderId, payload: message.payload, roomId: ws.roomId, isBroadcast: false };
-                    otherParticipant.send(JSON.stringify(roomMessage));
+                this._removeUserFromRoom(senderId, roomId, false);
+                this._send(ws, {
+                    type: 'left-room',
+                    roomId,
+                    ...(message.ackId ? { ackId: message.ackId } : {}),
+                });
+                break;
+            }
+
+            case 'room-message': {
+                const roomId = message.roomId ?? ws.activeRoomId;
+                if (!roomId || !this.rooms.get(roomId)?.has(senderId)) {
+                    this._send(ws, {
+                        type: 'error',
+                        message: 'You are not in a room.',
+                        ...(message.ackId ? { ackId: message.ackId } : {}),
+                    });
+                    return;
                 }
+
+                const timestamp = new Date();
+                const messageId = crypto.randomUUID();
+                const roomMessage = {
+                    type: 'message',
+                    id: messageId,
+                    from: senderId,
+                    payload: message.payload,
+                    roomId,
+                    isBroadcast: false,
+                    timestamp: timestamp.toISOString(),
+                };
+
+                this._persistAndNotify({
+                    _id: messageId,
+                    id: messageId,
+                    senderId,
+                    roomId,
+                    payload: message.payload,
+                    isBroadcast: false,
+                    timestamp,
+                });
+
+                this._sendToRoomLocal(roomId, roomMessage, senderId);
+                this._publishRemote({ kind: 'room', target: roomId, excludeUserId: senderId, message: roomMessage });
+
+                if (message.ackId) {
+                    this._send(ws, {
+                        type: 'ack',
+                        ackId: message.ackId,
+                        ok: true,
+                        messageId,
+                        roomId,
+                        timestamp: timestamp.toISOString(),
+                    });
+                }
+                break;
+            }
+
+            case 'update-presence': {
+                const nextMeta = { ...(this.userMeta.get(senderId) ?? {}), ...message.meta };
+                this.userMeta.set(senderId, nextMeta);
+                const ts = Date.now();
+                this._broadcastLocal({ type: 'presence-updated', id: senderId, meta: nextMeta, ts });
+                this._broadcastClientList();
+
+                if (message.ackId) {
+                    this._send(ws, {
+                        type: 'ack',
+                        ackId: message.ackId,
+                        ok: true,
+                        timestamp: new Date(ts).toISOString(),
+                    });
+                }
+                break;
+            }
+
+            case 'ping': {
+                this._send(ws, { type: 'pong', ts: message.ts ?? Date.now() });
                 break;
             }
 
             default: {
                 const _exhaustive: never = message;
                 void _exhaustive;
-                ws.send(JSON.stringify({ type: 'error', message: 'Unknown message type.' }));
+                this._send(ws, { type: 'error', message: 'Unknown message type.' });
             }
         }
     }
 
-    /**
-     * Send a direct message to a connected client by ID.
-     * Returns true if delivered, false if client not found.
-     */
-    async sendToClient(recipientId: string, payload: any, from: string = 'api'): Promise<boolean> {
-        const destinationWs = this.clients.get(recipientId);
-        if (!destinationWs) return false;
+    // ── Programmatic Server API ──────────────────────────────────────────────
 
-        const outboundMessage = { type: 'message', from, payload };
-        const dbMessage: Message = { senderId: from, recipientId, payload, isBroadcast: false, timestamp: new Date() };
-        this.messagesCollection?.insertOne(dbMessage).catch((err: unknown) => log.error({ err }, 'Error saving routed message.'));
-        destinationWs.send(JSON.stringify(outboundMessage));
+    /**
+     * Send a direct message to a connected user by ID.
+     * Returns true if delivered locally, false if user is not connected on this node.
+     */
+    async sendToClient(recipientId: string, payload: unknown, from: string = 'api'): Promise<boolean> {
+        const timestamp = new Date();
+        const messageId = crypto.randomUUID();
+        const outboundMessage = {
+            type: 'message',
+            id: messageId,
+            from,
+            to: recipientId,
+            payload,
+            timestamp: timestamp.toISOString(),
+        };
+
+        const delivered = this._sendToUserLocal(recipientId, outboundMessage);
+        this._publishRemote({ kind: 'direct', target: recipientId, message: outboundMessage });
+
+        if (!delivered) return false;
+
+        this._persistAndNotify({
+            _id: messageId,
+            id: messageId,
+            senderId: from,
+            recipientId,
+            payload,
+            isBroadcast: false,
+            timestamp,
+        });
         return true;
     }
 
     /**
-     * Broadcast a message to all clients except optional senderId.
+     * Send a message to all members of a room (optionally excluding a user ID).
      */
-    async broadcast(payload: any, from: string = 'api', excludeId?: string): Promise<void> {
-        const broadcastMessage = { type: 'message', from, payload, isBroadcast: true };
-        const dbBroadcastMessage: Message = { senderId: from, payload, isBroadcast: true, timestamp: new Date() };
-        this.messagesCollection?.insertOne(dbBroadcastMessage).catch((err: unknown) => log.error({ err }, 'Error saving broadcast message.'));
-        for (const [id, clientWs] of this.clients.entries()) {
-            if (excludeId && id === excludeId) continue;
-            clientWs.send(JSON.stringify(broadcastMessage));
-        }
+    async sendToRoom(roomId: string, payload: unknown, from: string = 'api', excludeId?: string): Promise<number> {
+        const timestamp = new Date();
+        const messageId = crypto.randomUUID();
+        const roomMessage = {
+            type: 'message',
+            id: messageId,
+            from,
+            roomId,
+            payload,
+            isBroadcast: false,
+            timestamp: timestamp.toISOString(),
+        };
+
+        this._persistAndNotify({
+            _id: messageId,
+            id: messageId,
+            senderId: from,
+            roomId,
+            payload,
+            isBroadcast: false,
+            timestamp,
+        });
+
+        const count = this._sendToRoomLocal(roomId, roomMessage, excludeId);
+        this._publishRemote({ kind: 'room', target: roomId, excludeUserId: excludeId, message: roomMessage });
+        return count;
     }
 
     /**
-     * Get the list of currently connected client IDs.
+     * Broadcast a message to all connected users except optional excludeId.
      */
+    async broadcast(payload: unknown, from: string = 'api', excludeId?: string): Promise<void> {
+        const timestamp = new Date();
+        const messageId = crypto.randomUUID();
+        const broadcastMessage = {
+            type: 'message',
+            id: messageId,
+            from,
+            payload,
+            isBroadcast: true,
+            timestamp: timestamp.toISOString(),
+        };
+
+        this._persistAndNotify({
+            _id: messageId,
+            id: messageId,
+            senderId: from,
+            payload,
+            isBroadcast: true,
+            timestamp,
+        });
+
+        this._broadcastLocal(broadcastMessage, excludeId);
+        this._publishRemote({ kind: 'broadcast', excludeUserId: excludeId, message: broadcastMessage });
+    }
+
+    /** Query persisted message history directly from server code. */
+    async getHistory(query?: HistoryQuery): Promise<StoredMessage[]> {
+        return this.store.getHistory(query);
+    }
+
+    /** Get the list of currently connected user IDs. */
     getConnectedUsers(): string[] {
-        return Array.from(this.clients.keys());
+        return Array.from(this.socketsByUser.keys());
+    }
+
+    /** Get rich presence metadata for all currently connected users. */
+    getPresence(): PresenceUser[] {
+        const list: PresenceUser[] = [];
+        for (const [id, sockets] of this.socketsByUser.entries()) {
+            const roomSet = new Set<string>();
+            for (const s of sockets) {
+                for (const r of s.rooms) roomSet.add(r);
+            }
+            list.push({
+                id,
+                meta: this.userMeta.get(id),
+                rooms: Array.from(roomSet),
+                connectedAt: this.userConnectedAt.get(id) ?? Date.now(),
+                connections: sockets.size,
+            });
+        }
+        return list;
+    }
+
+    /** Get the list of user IDs currently in a room. */
+    getRoomMembers(roomId: string): string[] {
+        return Array.from(this.rooms.get(roomId) ?? []);
+    }
+
+    /** Get all active room IDs. */
+    getRooms(): string[] {
+        return Array.from(this.rooms.keys());
     }
 }

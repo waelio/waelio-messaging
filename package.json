@@ -9,11 +9,42 @@
     "bugs": {
         "url": "https://github.com/waelio/waelio-messaging/issues"
     },
-    "main": "dist/MessagingHub.js",
-    "types": "dist/MessagingHub.d.ts",
+    "main": "dist/index.js",
+    "types": "dist/index.d.ts",
+    "exports": {
+        ".": {
+            "types": "./dist/index.d.ts",
+            "import": "./dist/index.js"
+        },
+        "./client": {
+            "types": "./dist/sdk/index.d.ts",
+            "import": "./dist/sdk/index.js"
+        },
+        "./bridge": {
+            "types": "./dist/sdk/SiteBridge.d.ts",
+            "import": "./dist/sdk/SiteBridge.js"
+        },
+        "./adapters/mongo": {
+            "types": "./dist/stores/mongo.d.ts",
+            "import": "./dist/stores/mongo.js"
+        },
+        "./adapters/realdb": {
+            "types": "./dist/stores/realdb.d.ts",
+            "import": "./dist/stores/realdb.js"
+        },
+        "./feathers": {
+            "types": "./dist/feathers/app.d.ts",
+            "import": "./dist/feathers/app.js"
+        },
+        "./web-component": {
+            "types": "./dist/client/components/waelio-message.d.ts",
+            "import": "./dist/client/components/waelio-message.js"
+        }
+    },
     "files": [
         "dist/",
-        "README.md"
+        "README.md",
+        "LICENSE"
     ],
     "type": "module",
     "publishConfig": {
@@ -21,20 +52,29 @@
     },
     "keywords": [
         "messaging",
+        "cross-site",
+        "cross-origin",
+        "bridge",
+        "rpc",
         "websocket",
         "real-time",
+        "rooms",
+        "presence",
+        "offline-first",
         "chat",
-        "express"
+        "typescript",
+        "waelio"
     ],
     "author": "Waelio",
     "license": "MIT",
     "engines": {
-        "node": ">=22"
+        "node": ">=20"
     },
-    "description": "A real-time messaging application with direct & broadcast messages, user lists, and optional MongoDB persistence.",
+    "description": "Type-safe real-time messaging hub and cross-site data bridge for Node.js & browsers — share live state and request/response data between websites, with rooms, presence, offline queue, and pluggable storage.",
     "dependencies": {
         "@feathersjs/feathers": "^5.0.43",
         "@feathersjs/socketio": "^5.0.43",
+        "@waelio/sockets": "^1.0.0",
         "dotenv": "^16.4.5",
         "express": "^4.22.1",
         "mongodb": "^6.8.0",

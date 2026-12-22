@@ -109,7 +109,7 @@ export class MessagesService {
                         });
                         return {
                             limit: (n: number) => ({
-                                toArray: async () => filtered.slice(0, n),
+                                toArray: async () => (dir === 1 ? filtered.slice(-n) : filtered.slice(0, n)),
                             }),
                         };
                     },

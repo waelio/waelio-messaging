@@ -1,326 +1,238 @@
-# waelio-messaging
+# @waelio/messaging
 
 [![npm version](https://img.shields.io/npm/v/%40waelio%2Fmessaging?logo=npm)](https://www.npmjs.com/package/@waelio/messaging)
 [![npm downloads](https://img.shields.io/npm/dm/%40waelio%2Fmessaging?logo=npm)](https://www.npmjs.com/package/@waelio/messaging)
 [![CI](https://github.com/waelio/waelio-messaging/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/waelio/waelio-messaging/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
 
-Real-time messaging hub powered by [FeathersJS](https://feathersjs.com) channels and Socket.io — direct messages, broadcasts, private rooms, user lists, history, and optional MongoDB persistence.
+**Type-safe cross-site data bridge & real-time messaging hub for Node.js and browsers.**
 
-Live Demo: https://waelio-messaging.onrender.com/
+Share live state, hand off sessions, and perform real-time **request/response RPC between independent websites** (across domains, tabs, or devices) — backed by a hardened WebSocket hub with named rooms, presence, offline outbox queueing, Zod validation, and pluggable storage.
 
-## What is this?
+> Browsers block `localStorage`, `BroadcastChannel`, and `window.postMessage` across different origins and devices. `@waelio/messaging` bridges websites cleanly in a few lines of TypeScript.
 
-`waelio-messaging` gives you:
+---
 
-- a real-time Socket.io server built on **FeathersJS channels** (no REST)
-- a ready-to-use chat UI (`public/index.html`)
-- direct message + broadcast + private rooms + message history
-- optional MongoDB persistence (falls back to in-memory automatically)
-
-The original `MessagingHub` (raw `ws`) is kept as a standalone library export. The server now uses a Feathers app layered on top, replacing the hand-rolled broadcast loops with declarative channel routing.
-
-If you just want to run and chat locally, use the 5-minute guide below.
-
-## 5-minute start (recommended)
-
-### 1) Install dependencies
-
-```bash
-npm install
-```
-
-### 2) Start the app
-
-```bash
-npm run dev
-```
-
-### 3) Open the app
-
-Open your browser at:
-
-- http://localhost:8080
-
-### 4) Test chat quickly
-
-Open **2 browser tabs** to the same URL and:
-
-- send a direct message
-- click **Broadcast** for all users
-- click **History** to load previous messages
-
-## How to use the UI
-
-- **Users Online** (left): pick a user for direct messages
-- **Send**: sends to selected user
-- **Broadcast**: sends to everyone
-- **History**: loads saved/in-memory message history
-- **Room Start/Leave**: optional focused room messaging
-- **Install** (when shown): install the PWA
-
-## Background activity indicators
-
-When the tab is in background and a new message arrives, the app shows:
-
-- unread count in the tab title
-- a favicon badge
-- pulsing activity dot + count in the header
-
-The indicator clears when you return to the tab/window.
-
-## PWA (Installable Client)
-
-The bundled UI under `public/` is a Progressive Web App:
-
-- Installable on desktop and mobile (manifest + service worker)
-- Basic offline support (core assets cached, navigation fallback)
-- Install prompt via `beforeinstallprompt`
-
-## Troubleshooting
-
-### App doesn’t open
-
-- Ensure server is running (`npm run dev`)
-- Ensure port `8080` is free
-
-### No messages between tabs
-
-- Make sure both tabs use the same server URL
-- Hard refresh both tabs after restarting server
-
-### MongoDB persistence not working
-
-- Set `MONGO_URI` to a valid Mongo connection string
-- Without `MONGO_URI`, app uses in-memory storage by design
-
-## Package install
-
-If you want to use this as a library in your own project:
+## Install
 
 ```bash
 npm install @waelio/messaging
 ```
 
-## Library usage (server)
+Requires **Node.js >= 20**.
 
-```bash
-npm run dev       # start in dev (ts-node)
-npm run build     # compile TypeScript
-npm start         # run compiled server
-```
+---
 
-### Web APIs used (client activity indicators)
+## 1. Cross-Site Data Sharing & Request/Response Bridge (`SiteBridge`)
 
-- Page Visibility API (`document.hidden`, `visibilitychange`)
-- Window focus event (`window.addEventListener('focus', ...)`)
-- Document title updates (`document.title`)
-- Favicon updates via `<link rel="icon">` + Canvas API
-- PWA install events (`beforeinstallprompt`, `appinstalled`)
+Connect any two websites — even on different domains or different devices — through a shared channel.
 
-## Advanced: create your own server
+### Server (5 lines)
 
 ```ts
-import http from "http";
-import express from "express";
-import { createFeathersApp } from "./src/feathers/app.js";
+import http from 'node:http';
+import { MessagingHub } from '@waelio/messaging';
 
-const app = express();
-const server = http.createServer(app);
+const server = http.createServer();
+const hub = new MessagingHub(server, {
+  allowedOrigins: ['https://site-a.com', 'https://site-b.com'],
+  secret: process.env.HUB_SECRET,
+});
 
-// Socket.io + Feathers channels, no REST
-// Optional: pass a MongoDB URI as second argument
-await createFeathersApp(server, process.env.MONGO_URI);
-
-server.listen(8080, () => console.log("ready"));
-```
-
-If you prefer the original raw-`ws` hub as a library:
-
-```ts
-import http from "http";
-import express from "express";
-import { MessagingHub } from "@waelio/messaging";
-
-const app = express();
-const server = http.createServer(app);
-
-const hub = new MessagingHub(server, { mongoURI: process.env.MONGO_URI });
 await hub.ready;
-
-server.listen(8080, () => console.log("ready"));
+server.listen(8080);
 ```
 
-## Web Component
-
-Auto-send on connect:
-
-```html
-<waelio-message target="USER_ID" message="hello"></waelio-message>
-```
-
-Broadcast:
-
-```html
-<waelio-message message="hello everyone" broadcast></waelio-message>
-```
-
-Manual:
-
-```html
-<waelio-message id="msg" send-on="manual" target="USER_ID"></waelio-message>
-<script>
-  msg.addEventListener("connected", () => msg.send("hi again"));
-</script>
-```
-
-Attributes: target, message, broadcast, ws-url, send-on (connect|manual|click), reconnect.
-Events: connected, disconnected, sent, error.
-
-## Architecture
-
-```
-src/
-  feathers/
-    app.ts          ← Feathers app, Socket.io transport (no REST)
-    channels.ts     ← Declarative channel routing rules
-    services/
-      messages.ts   ← create (send) + find (history)
-      rooms.ts      ← create (join private room)
-  MessagingHub.ts   ← Original raw-ws hub (library export, unchanged)
-  server.ts         ← HTTP server entry point
-public/
-  index.html        ← p5.js canvas UI using socket.io-client
-```
-
-### How Feathers channels replace the old broadcast loops
-
-| Scenario               | Channel used                                  |
-| ---------------------- | --------------------------------------------- |
-| Direct message         | `direct/<recipientId>`                        |
-| Broadcast              | `all` (filtered to exclude sender)            |
-| Room message           | `rooms/<roomId>` (filtered to exclude sender) |
-| Room join notification | `direct/<userId>` + `direct/<partnerId>`      |
-
-Each connected socket is placed in `all` and `direct/<id>` on connect. When two clients join a room their sockets are also added to `rooms/<roomId>`. Feathers `service.publish()` in `channels.ts` decides which channel receives each service event — no manual looping required.
-
-## Protocol (Summary)
-
-### Client → Server (Socket.io emit)
-
-| Old `ws` message type | New Feathers call                                                   |
-| --------------------- | ------------------------------------------------------------------- |
-| `route`               | `socket.emit('messages::create', { type:'route', to, payload })`    |
-| `broadcast`           | `socket.emit('messages::create', { type:'broadcast', payload })`    |
-| `get-history`         | `socket.emit('messages::find', {}, callback)`                       |
-| `join-room`           | `socket.emit('rooms::create', { with: partnerId })`                 |
-| `room-message`        | `socket.emit('messages::create', { type:'room-message', payload })` |
-| `start-typing`        | `socket.emit('start-typing')`                                       |
-| `stop-typing`         | `socket.emit('stop-typing')`                                        |
-
-### Server → Client (Socket.io events)
-
-- `register-success` `{ id }` — your assigned client ID
-- `user-list` `{ users[] }` — full list of connected IDs
-- `user-joined` `{ id, ts }` / `user-left` `{ id, ts }`
-- `user-typing` `{ id }` / `user-stopped-typing` `{ id }`
-- `messages created` `{ senderId, recipientId, payload, isBroadcast, roomId, timestamp }` — Feathers service event
-- `rooms created` `{ roomId, userId, partnerId }` — Feathers service event
-
-## Persistence (Optional)
-
-Pass a MongoDB URI to `createFeathersApp` (or `MessagingHub`) to persist messages across restarts. Without it, an in-memory store is used automatically (last 100 messages).
+### Website B — Provide Data & Share Live State
 
 ```ts
-await createFeathersApp(server, process.env.MONGO_URI);
+import { createSiteBridge } from '@waelio/messaging/bridge';
+
+const bridge = createSiteBridge('wss://hub.example.com', {
+  site: 'checkout',
+  channel: 'session-42',
+  token: 'my-secret',
+});
+
+await bridge.connect();
+
+// Answer live requests from other websites
+bridge.respond('get-cart', () => ({
+  items: [{ sku: 'BOOK-1', qty: 1 }],
+  total: 29.99,
+}));
+
+// Share live state (late-joining websites automatically sync the latest value)
+await bridge.share('theme', { mode: 'dark', accent: '#3b82f6' });
 ```
 
-## GitHub webhook sync
+### Website A — Request Information & Subscribe to Shared State
 
-The server can synchronize `portalRequests` records from GitHub webhook events through:
+```ts
+import { createSiteBridge } from '@waelio/messaging/bridge';
 
-- `POST /api/github/webhook`
-- HMAC verification via `GITHUB_WEBHOOK_SECRET` and GitHub's `X-Hub-Signature-256` header
+const bridge = createSiteBridge('wss://hub.example.com', {
+  site: 'storefront',
+  channel: 'session-42',
+  token: 'my-secret',
+});
 
-Supported event types:
+await bridge.connect();
 
-- `issues`
-- `pull_request`
-- `repository_dispatch`
+// Request data from Website B and await its response
+const cart = await bridge.request('get-cart');
+console.log(cart.total); // 29.99
 
-### How a GitHub event finds a portal request
+// Receive shared state updates (and immediately get the latest value on join)
+bridge.onShared('theme', (theme, meta) => {
+  console.log(`Theme from ${meta.fromSite}:`, theme);
+});
 
-For `issues` and `pull_request` events, include the request ID in either:
-
-- the issue/PR body as `Portal-Request-Id: <requestId>`
-- a label such as `portal-request:<requestId>`
-
-Optional metadata can also be supplied:
-
-- `Session-Code: <code>` in the body, or a label like `session:<code>`
-- labels like `started` or `in-progress` to promote the request status to `started`
-
-Status mapping:
-
-- `issues` → `imported` by default, or `started` when a started-style label is present
-- `pull_request` → `started`
-- `repository_dispatch` → explicit `client_payload.status`
-
-### Explicit sync via `repository_dispatch`
-
-Send a `repository_dispatch` payload with:
-
-```json
-{
-  "action": "portal-request-sync",
-  "client_payload": {
-    "requestId": "<requestId>",
-    "status": "imported",
-    "hostDisplayName": "octocat",
-    "sessionCode": "ROOM-42"
-  }
-}
+// Emit or listen to cross-site events
+await bridge.emit('checkout-started', { orderId: 'ORD-99' });
 ```
 
-This is handy when you want GitHub Actions to drive the sync directly instead of inferring it from labels or issue bodies.
+---
 
-### Built-in GitHub Actions helper
+## 2. Real-Time Messaging Client (`@waelio/messaging/client`)
 
-This repository now includes `.github/workflows/portal-request-sync.yml`.
+Built on [`@waelio/sockets`](https://www.npmjs.com/package/@waelio/sockets), `MessagingClient` works in both **browsers** and **Node.js (20+)** with:
 
-It can help in two ways:
+- Automatic reconnect with exponential backoff & `ping`/`pong` heartbeats
+- Promise-based server acknowledgements (`send`, `broadcast`, `joinRoom`, `sendToRoom`, `getHistory`)
+- **Offline outbox queue** — messages sent while disconnected flush automatically on reconnect
+- Automatic room re-join on reconnect
+- Reactive local message cache (`client.messages`, `client.users`, `client.presence`)
 
-- **Manual sync** from the GitHub Actions UI with `requestId`, `status`, `hostDisplayName`, and `sessionCode`
-- **Automatic sync dispatch** for matching `issues` and `pull_request` activity by emitting a `repository_dispatch` event on the same repo
+```ts
+import { MessagingClient } from '@waelio/messaging/client';
 
-Recommended setup modes:
+const client = new MessagingClient('ws://localhost:8080', {
+  token: 'my-secret',
+  queueOffline: true,
+});
 
-1. **Direct webhook mode**
+client.on('message', (msg) => {
+  console.log(`[${msg.roomId ?? 'direct'}] ${msg.from}:`, msg.payload);
+});
 
-- Configure your GitHub webhook to send `issues` and `pull_request` directly to `/api/github/webhook`
-- Use this when you want the fewest moving parts
+client.on('user-list', ({ users, presence }) => {
+  console.log('Online:', users, presence);
+});
 
-2. **Workflow-assisted mode**
+const myId = await client.connect();
 
-- Enable the included `Portal Request Sync` workflow
-- Configure your GitHub webhook to send `repository_dispatch` to `/api/github/webhook`
-- Use this when you want GitHub Actions to normalize issue/PR activity before your server receives it
+// Named multi-user rooms
+await client.joinRoom('engineering');
+await client.sendToRoom('engineering', { text: 'Deploy finished!' });
 
-To avoid duplicate updates, pick one mode per repository instead of enabling both issue/PR webhooks _and_ workflow-generated `repository_dispatch` events for the same sync flow.
+// Direct messages & broadcasts with delivery ACKs
+await client.send(otherUserId, { text: 'Hey!' });
+await client.broadcast({ announcement: 'Maintenance at 02:00 UTC' });
 
-## Release Scripts
-
-Patch / Minor / Major then publish:
-
-```bash
-npm run release:patch && npm run release:publish
-npm run release:minor && npm run release:publish
-npm run release:major && npm run release:publish
+// Presence metadata & cursor-paginated history
+await client.updatePresence({ displayName: 'Wael', status: 'online' });
+const history = await client.getHistory({ roomId: 'engineering', limit: 50 });
 ```
+
+---
+
+## 3. Production Server Features (`MessagingHub`)
+
+### Custom Auth, Multi-Tab Users & Origin Allowlist
+
+```ts
+import { MessagingHub } from '@waelio/messaging';
+
+const hub = new MessagingHub(server, {
+  allowedOrigins: ['https://app.example.com', 'https://admin.example.com'],
+  authenticate: async (req) => {
+    const url = new URL(req.url ?? '/', 'http://localhost');
+    const session = await verifyJwt(url.searchParams.get('token'));
+    if (!session) return null; // Rejects with 401
+    return {
+      userId: session.sub, // Multiple tabs with the same userId stay synced
+      meta: { name: session.name, role: session.role },
+    };
+  },
+  rateLimit: { maxMessages: 60, windowMs: 10_000 },
+  maxPayloadBytes: 64 * 1024,
+  webhooks: [
+    {
+      url: 'https://api.example.com/webhooks/messaging',
+      secret: process.env.WEBHOOK_SECRET, // Adds HMAC-SHA256 `x-webhook-signature`
+      events: ['message', 'user-joined'],
+    },
+  ],
+});
+```
+
+### Pluggable Persistence Adapters
+
+By default, `MessagingHub` uses a bounded `MemoryMessageStore` with proper latest-N chronological history. Swap in any storage backend via `store`:
+
+```ts
+// MongoDB adapter (indexed, latest-N chronological queries)
+import { MongoMessageStore } from '@waelio/messaging/adapters/mongo';
+const store = new MongoMessageStore({ uri: process.env.MONGO_URI! });
+const hub = new MessagingHub(server, { store });
+```
+
+```ts
+// @waelio/realdb adapter (works with any RealDB Collection)
+import { createRealDBStore } from '@waelio/messaging/adapters/realdb';
+const store = createRealDBStore(db.collection('messages'));
+const hub = new MessagingHub(server, { store });
+```
+
+Or implement the 2-method `MessageStore` interface (`save` + `getHistory`) for PostgreSQL, SQLite, Redis, or Cloudflare D1.
+
+### Horizontal Scaling (`PubSubAdapter`)
+
+Pass a custom `PubSubAdapter` (e.g. Redis Pub/Sub or NATS) via `new MessagingHub(server, { pubsub })` to fan out direct messages, room messages, and broadcasts across multiple server instances.
+
+---
+
+## 4. Declarative Web Component (`<waelio-message>`)
+
+Even static HTML pages can send and listen to cross-site messages declaratively:
+
+```html
+<script type="module">
+  import '@waelio/messaging/web-component';
+</script>
+
+<waelio-message
+  ws-url="wss://hub.example.com"
+  room="site-sync"
+  token="my-secret"
+  message="hello from site A"
+></waelio-message>
+```
+
+Attributes: `ws-url`, `token`, `room`, `target`, `message`, `broadcast`, `send-on` (`connect` | `manual` | `click`), `reconnect`.  
+Events: `connected`, `disconnected`, `sent`, `message`, `user-list`, `room-joined`, `error`.
+
+---
+
+## Package Exports
+
+| Import Path | Contents |
+| --- | --- |
+| `@waelio/messaging` | `MessagingHub`, `MemoryMessageStore`, `RealDBMessageStore`, `LocalPubSubAdapter`, `createWebhookDispatcher`, Zod protocol schemas & types |
+| `@waelio/messaging/client` | `MessagingClient`, `createMessagingClient`, `SiteBridge`, `createSiteBridge` |
+| `@waelio/messaging/bridge` | `SiteBridge`, `createSiteBridge` (cross-site data sharing & RPC) |
+| `@waelio/messaging/adapters/mongo` | `MongoMessageStore` |
+| `@waelio/messaging/adapters/realdb` | `RealDBMessageStore`, `createRealDBStore` |
+| `@waelio/messaging/web-component` | `WaelioMessageElement` (`<waelio-message>`) |
+| `@waelio/messaging/feathers` | `createFeathersApp` (legacy Socket.io + Feathers channels server) |
+
+---
+
+## Self-Hosting & Demo Server
+
+See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for running the bundled demo PWA (`npm run dev`), Docker setup, Render deployment, and GitHub webhook sync endpoints.
 
 ## License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-- [https://waelio.com/packages/@waelio/messaging](https://waelio.com/packages/@waelio/messaging)
-
+MIT — see [LICENSE](LICENSE) for details.
